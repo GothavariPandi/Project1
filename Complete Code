@@ -1,0 +1,707 @@
+
+import streamlit as st
+from datetime import datetime
+import pandas as pd
+import pymysql
+import googleapiclient.discovery
+from googleapiclient.errors import HttpError
+import json
+import os
+from textblob import TextBlob
+from deep_translator import GoogleTranslator
+from googleapiclient.discovery import build
+import matplotlib.pyplot as plt
+import seaborn as sns
+
+##### Assigning API variables #####
+api_service_name = "youtube"
+api_version = "v3"
+api_key = "AIzaSyCyBCqjyVa9QSe2rJDej9jNYjBydCSAznI"  
+youtube = googleapiclient.discovery.build(api_service_name, api_version, developerKey=api_key)
+
+mydb = pymysql.connect(
+    host="localhost",  
+    user="root",
+    password="kavin07",
+    database="youtube_data"
+)
+
+mycursor = mydb.cursor()
+
+##### Streamlit app setup #####
+st.set_page_config(page_title="YouTube Data Harvesting and Warehousing",
+                   layout="wide",
+                   initial_sidebar_state="expanded")
+backgroundColor="WHITE"
+
+##### Sidebar Menu #####
+with st.sidebar:
+    st.title("YouTube Data Harvesting and Warehousing")
+    selected = st.selectbox("Navigation", ["Home", "Extract & Transform","sentimental analysis"])
+
+# ##### Home Page #####
+st.markdown('<h1 style="color:white">YOUTUBE DATA HARVESTING and WAREHOUSING using SQL and STREAMLIT</h1>', unsafe_allow_html=True)
+
+st.markdown("""
+    <style>
+    /* Change tab text color and background */
+    .stTabs [data-baseweb="tab"] {
+        background-color: #0e1117;      /* Dark background */
+        color: white;                   /* White text */
+        border-radius: 5px 5px 0 0;
+        padding: 10px;
+        margin-right: 2px;
+    }
+
+    .stTabs [data-baseweb="tab"]:hover {
+        background-color: #262730;     /* Hover color */
+        color: #1abc9c;                /* Hover text color */
+    }
+
+    .stTabs [aria-selected="true"] {
+        background-color: #1abc9c !important;  /* Active tab color */
+        color: black !important;
+    }
+    </style>
+""", unsafe_allow_html=True)
+
+
+st.markdown("""
+    <style>
+    /* Make text input label and user input white */
+    label, .stTextInput > div > input {
+        color: white !important;
+    }
+
+    /* Optional: change background and border color of input box */
+    .stTextInput > div {
+        background-color: #1c1c1c;
+        border: 1px solid #ccc;
+        border-radius: 5px;
+    }
+    </style>
+""", unsafe_allow_html=True)
+
+
+import streamlit as st
+
+st.markdown(
+    """
+    <style>
+    .stApp {
+        background-image: url("https://i.pinimg.com/originals/d8/ca/42/d8ca427d0aa08f13dfb7620dc3d80042.jpg");
+        background-attachment: fixed;
+        background-size: cover;
+    }
+    </style>
+    """,
+    unsafe_allow_html=True
+)
+
+
+
+
+
+def channel_data(channel_id):
+    try:
+        request = youtube.channels().list(
+            part="snippet,contentDetails,statistics",
+            id=channel_id
+        )
+        response = request.execute()
+
+        if 'items' in response and len(response['items']) > 0:
+            item = response['items'][0]
+            iso_datetime = item['snippet']['publishedAt']
+            parsed_datetime = datetime.fromisoformat(iso_datetime.replace("Z", "+00:00"))
+            mysql_datetime = parsed_datetime.strftime("%Y-%m-%d %H:%M:%S")
+
+            data = {
+                "channel_id": channel_id,
+                "channel_name": item['snippet']['title'],
+                "channel_des": item['snippet']['description'],
+                "channel_pat": mysql_datetime,
+                "channel_pid": item['contentDetails']['relatedPlaylists']['uploads'],
+                "channel_vc": int(item['statistics'].get('videoCount', 0)),
+                "channel_sub": item['statistics'].get('subscriberCount', 'Hidden'),
+                "channel_vic": int(item['statistics'].get('viewCount', 0)),
+            }
+
+            return data 
+
+        else:
+            print("Error: 'items' key is missing or empty.")
+            return None
+
+    except Exception as e:
+        print(f"An error occurred: {e}")
+        return None
+
+
+
+
+
+
+
+##### Function to fetch all playlist IDs #####
+def get_playlists_of_channell(channel_id):
+    next_page_token = None
+    All_data = [] 
+
+    
+
+    while True:
+       
+        try:
+            request = youtube.playlists().list(
+                part="snippet,contentDetails",
+                channelId=channel_id,
+                maxResults=50,
+                pageToken=next_page_token
+            )
+            response = request.execute()
+        except HttpError as e:
+            print(f"HTTP Error: {e}")
+            if e.resp.status == 404:
+                print(f"Error 404: Channel {channel_id} not found.")
+            else:
+                print(f"An error occurred: {e}")
+            return [] 
+        
+        for item in response['items']:
+            iso_datetime=item['snippet']['publishedAt']
+            parsed_datetime = datetime.fromisoformat(iso_datetime.replace("Z", "+00:00"))
+            mysql_datetime = parsed_datetime.strftime("%Y-%m-%d %H:%M:%S")
+            data = {
+                "playlist_id": item['id'],
+                "description": item['snippet']['description'],
+                "channel_name": item['snippet']['channelTitle'],
+                "published_at": mysql_datetime,
+            }
+            All_data.append(data)
+
+      
+        next_page_token = response.get('nextPageToken')
+        if next_page_token is None:
+            break 
+
+    return All_data
+
+
+
+#### Function to fetch video id
+
+
+
+
+
+def get_video_ids(channel_id):
+    video_ids = []
+
+    try:
+     
+        response = youtube.channels().list(
+            id=channel_id,
+            part="contentDetails"
+        ).execute()
+
+        
+        if 'items' in response and len(response['items']) > 0:
+            playlist_id = response['items'][0]['contentDetails']['relatedPlaylists']['uploads']
+        else:
+            print(f"No items found for channel {channel_id}")
+            return video_ids  # Return an empty list if no playlists are found
+
+        next_page_token = None
+
+        
+        while True:
+            request = youtube.playlistItems().list(
+                part="snippet",
+                playlistId=playlist_id,
+                maxResults=50,
+                pageToken=next_page_token
+            ).execute()
+
+   
+            if 'items' in request:
+                for item in request['items']:
+                    video_ids.append(item['snippet']['resourceId']['videoId'])
+            else:
+                print(f"No videos found in playlist {playlist_id}")
+                break
+
+            next_page_token = request.get('nextPageToken')
+            if next_page_token is None:
+                break  
+
+    except HttpError as e:
+        print(f"An error occurred: {e}")
+    except KeyError as e:
+        print(f"KeyError: Missing expected key {e} in the response.")
+    except Exception as e:
+        print(f"Unexpected error: {e}")
+
+    return video_ids
+
+
+
+
+##### Function to fetch video details #####
+
+def get_video_info(video_ids):
+    video_data = []
+    
+    for video_id in video_ids:
+        request = youtube.videos().list(
+            part="snippet,contentDetails,statistics",
+            id=video_id
+        )
+        response = request.execute()
+        
+        for item in response.get("items", []):
+            iso_datetime= item['snippet']['publishedAt']
+            parsed_datetime = datetime.fromisoformat(iso_datetime.replace("Z", "+00:00"))
+            sql_datetime = parsed_datetime.strftime("%Y-%m-%d %H:%M:%S")
+            data = {
+                "video_id": video_id,
+                "channel_id": item['snippet']['channelId'],
+                "channel_name": item['snippet']['channelTitle'],
+                "video_title":response['items'][0]['snippet']['title'],
+                "published_at": sql_datetime,
+                "fav_count": item['statistics'].get('favoriteCount', '0'),
+                "views_count": item['statistics'].get('viewCount', '0'),
+            }
+            video_data.append(data)
+
+            
+
+    
+    return video_data
+
+
+
+
+##### Function to fetch comment details #####
+
+from googleapiclient.errors import HttpError
+
+def get_comment_details(videoids):
+   
+    comment_data = []
+
+    try:
+        for video_id in videoids:
+            request = youtube.commentThreads().list(
+                part="snippet",
+                videoId=video_id,
+                maxResults=50
+            )
+            response = request.execute()
+
+            for item in response.get('items', []):
+                data = {
+                    "comment_id": item['snippet']['topLevelComment']['id'],
+                    "video_id": item['snippet']['topLevelComment']['snippet']['videoId'],
+                    "comment_text": item['snippet']['topLevelComment']['snippet']['textDisplay'],
+                    "like_count": item['snippet']['topLevelComment']['snippet']['likeCount'],
+                    "reply_count": item['snippet']['totalReplyCount']
+                }
+                comment_data.append(data)
+
+    except HttpError as e:
+        if "disabled comments" in str(e):
+            print("Comments are disabled for this video.")
+        else:
+            print(f"An error occurred: {e}")
+
+
+    return comment_data
+
+
+
+
+
+##### Function to Create Tables #####
+def create_tables():
+    mycursor.execute(""" 
+        CREATE TABLE IF NOT EXISTS channels (
+            channel_id VARCHAR(100) PRIMARY KEY,
+            channel_name VARCHAR(100),
+            channel_des VARCHAR(255),
+            channel_pat DATETIME(6),
+            channel_pid VARCHAR(100),
+            channel_vc INT,
+            channel_sub INT,
+            channel_vic INT
+        )
+    """)
+    mycursor.execute(""" 
+        CREATE TABLE IF NOT EXISTS playlists (
+            playlist_id VARCHAR(100) PRIMARY Key,
+            description VARCHAR(255),
+            channel_name varchar(100),
+            published_at DATETIME(6)
+        )
+    """)
+    mycursor.execute(""" 
+        CREATE TABLE IF NOT EXISTS videos (
+            video_id VARCHAR(100) PRIMARY KEY,
+            channel_id VARCHAR(100),
+            channel_name VARCHAR(100),
+            published_at DATETIME(6),
+            fav_count int,
+            views_count int
+        )
+    """)             
+        
+    mycursor.execute(""" 
+    CREATE TABLE IF NOT EXISTS comments (
+        comment_id VARCHAR(100) PRIMARY KEY,
+        video_id VARCHAR(100),
+        comment_text TEXT,
+        like_count INT,
+        reply_count int,
+        
+        FOREIGN KEY (video_id) REFERENCES videos(video_id)
+    )
+""")
+    
+    mydb.commit()
+
+
+
+
+                
+        
+        
+
+
+   
+    # Establish a database connection
+    mydb = pymysql.connect(
+        host="localhost",  
+        user="root",
+        password="kavin07",
+        database="youtube_data"
+    )
+
+
+
+def upload_to_sql(details, mydb):
+    mycursor = mydb.cursor()
+
+    # Inserting data into the channels table
+    
+    try:
+        for channel in details["channels"]:
+            channel_id = channel['channel_id']
+            channel_name = channel['channel_name']
+            channel_des = channel['channel_des']
+            channel_pat = channel['channel_pat']
+            channel_pid = channel['channel_pid']
+            channel_vc = channel['channel_vc']
+            channel_sub = channel['channel_sub']
+            channel_vic = channel['channel_vic']
+
+            mycursor.execute("""
+                INSERT IGNORE INTO channels (channel_id, channel_name, channel_des, channel_pat, 
+                channel_pid, channel_vc, channel_sub, channel_vic)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+            """, (channel_id, channel_name, channel_des, channel_pat, channel_pid, channel_vc, channel_sub, channel_vic))
+
+        mydb.commit()
+    except Exception as e:
+        print(f"Error inserting data into database: {e}")    
+     
+    # Inserting data into the playlists table
+    for playlist in details["playlists"]:
+        playlist_id = playlist['playlist_id']
+        description = playlist['description']
+        channel_name = playlist['channel_name']
+        published_at = playlist['published_at']
+
+        mycursor.execute("""
+            INSERT IGNORE INTO playlists (playlist_id, description, channel_name, published_at)
+            VALUES (%s, %s, %s, %s)
+        """, (playlist_id, description, channel_name, published_at))
+
+    mydb.commit() 
+
+    # Inserting data into the videos table
+    for video in details["videos"]:
+        video_id = video['video_id']
+        channel_id = video['channel_id']
+        channel_name = video['channel_name']
+        video_title=video['video_title']
+        published_at = video['published_at']
+        fav_count = video['fav_count']
+        views_count = video['views_count']
+
+        mycursor.execute("""
+            INSERT IGNORE INTO videos (video_id, channel_id, channel_name,video_title, published_at, fav_count, views_count)
+            VALUES (%s, %s, %s, %s, %s,%s, %s)
+        """, (video_id, channel_id, channel_name,video_title, published_at, fav_count, views_count))
+
+    mydb.commit() 
+    # Inserting data into the comments table
+    for comment in details["comments"]:
+        comment_id = comment['comment_id']
+        video_id = comment['video_id']
+        comment_text = comment['comment_text']
+        like_count = comment['like_count']
+        reply_count = comment['reply_count']
+
+        mycursor.execute("""
+            INSERT IGNORE INTO comments (comment_id, video_id, comment_text, like_count, reply_count)
+            VALUES (%s, %s, %s, %s, %s)
+        """, (comment_id, video_id, comment_text, like_count, reply_count))
+
+    mydb.commit() 
+
+    print("Data uploaded successfully to the database!")
+
+
+    mydb.commit()
+
+
+
+
+    # Function to get channel details
+def channel_details(channel_id):
+    ch_details = [channel_data(channel_id)]
+    pl_details = get_playlists_of_channell(channel_id)
+    vi_ids = get_video_ids(channel_id)
+    vi_details = get_video_info(vi_ids)
+    com_details = get_comment_details(vi_ids)
+    
+    
+    return {
+        "channels": ch_details, 
+        "playlists": pl_details,
+        "videos": vi_details,
+        "comments": com_details
+    }
+
+
+
+
+    # EXTRACT AND TRANSFORM PAGE
+if selected == "Extract & Transform":
+   
+    tab1, tab2, tab3 = st.tabs(["Data Extract", "Migrate to SQL", "Queries"])
+
+
+    
+    # EXTRACT TAB
+    with tab1:
+        channel_id = st.text_input("Enter YouTube Channel ID:")
+        
+        if channel_id and st.button("Extract Data"):
+            with st.spinner("Fetching channel details..."):
+            
+                details = channel_details(channel_id)
+
+                st.write("Channel Details:")
+                st.dataframe(details["channels"])
+
+                st.write("Playlists:")
+                st.dataframe(details["playlists"])
+                
+                st.write("Videos:")
+                st.dataframe(details["videos"])
+
+                st.write("Comments:")
+                st.dataframe(details["comments"])
+
+
+
+
+    with tab2:
+  
+
+        if st.button("Upload Data to SQL"):
+            with st.spinner("Uploading data to SQL..."):
+                details = channel_details(channel_id)
+
+             
+                if details:
+                    upload_to_sql(details, mydb)  
+                    st.success("Transformed data successfully uploaded to SQL database.")
+                else:
+                    st.error("Failed to retrieve data for the given Channel ID. Please check and try again.")
+       
+
+    with tab3:
+        st.subheader("SQL Queries")
+        view2 = st.checkbox("View Query")
+        if view2:
+                    mydb = pymysql.connect(
+                host="localhost",  
+                user="root",
+                password="kavin07",
+                database="youtube_data"
+            )
+        mycursor = mydb.cursor()
+
+        question = st.selectbox(
+            "Select your question",
+            (
+                "What are the names of all the videos and their corresponding channels?",
+                "Which channels have the most number of videos, and how many videos do they have?",
+                "What are the top 10 most viewed videos and their respective channels?",
+                "What is the total number of views for each channel, and what are their corresponding channel names?",
+                "What are the names of all the channels that have published videos in the year 2022?",
+            )
+        )
+
+        queries = {
+            "What are the names of all the videos and their corresponding channels?":
+                "SELECT Video_title, Channel_name  FROM videos",
+                                                
+            "Which channels have the most number of videos, and how many videos do they have?":
+                "SELECT Channel_Name, channel_vc FROM channels ORDER BY channel_vc DESC",
+
+            "What are the top 10 most viewed videos and their respective channels?":
+                "SELECT Channel_Name, Video_title, views_count FROM videos ORDER BY Views_Count DESC LIMIT 10",
+
+            "What is the total number of views for each channel, and what are their corresponding channel names?":
+                "SELECT Channel_Name, Channel_vc FROM channels ORDER BY Channel_Vc DESC",
+
+            "What are the names of all the channels that have published videos in the year 2022?":
+                "SELECT Channel_Name, Video_title, published_at FROM videos WHERE YEAR(published_at) = 2022",
+
+        }
+
+        if question in queries:
+            query = queries[question]
+            mycursor.execute(query)
+            result = mycursor.fetchall()
+            columns = [desc[0] for desc in mycursor.description]
+            df = pd.DataFrame(result, columns=columns)
+            st.write(df)
+
+        mydb.close()
+
+if selected == "sentimental analysis":
+    tab1,tab2 = st.tabs(["analysis" , "visualization"])
+
+
+    with tab1:
+            api_key = "AIzaSyCyBCqjyVa9QSe2rJDej9jNYjBydCSAznI"  
+
+            youtube = build("youtube", "v3", developerKey=api_key)
+
+            
+            def get_comment_details(video_ids, max_results=5000):
+                comment_data = []
+                for video_id in video_ids:
+                    try:
+                        next_page_token = None
+                        while len(comment_data) < max_results:
+                            request = youtube.commentThreads().list(
+                                part="snippet",
+                                videoId=video_id,
+                                maxResults=min(100, max_results - len(comment_data)),
+                                pageToken=next_page_token
+                            )
+                            response = request.execute()
+
+                            for item in response.get('items', []):
+                                comment = item['snippet']['topLevelComment']['snippet']
+                                comment_data.append({
+                                    "comment_id": item['snippet']['topLevelComment']['id'],
+                                    "video_id": video_id,
+                                    "comment_text": comment['textDisplay'],
+                                    "like_count": comment['likeCount'],
+                                    "reply_count": item['snippet']['totalReplyCount']
+                                })
+
+                            next_page_token = response.get("nextPageToken")
+                            if not next_page_token:
+                                break
+                    except HttpError as e:
+                        error_msg = str(e)
+                        if "commentsDisabled" in error_msg:
+                            st.warning(f"Comments are disabled for video {video_id}. Skipping...")
+                        else:
+                            st.error(f"Error fetching comments for video {video_id}: {error_msg}")
+                return comment_data[:max_results]
+
+            # Function to analyze comments
+            def analyze_comments(comments):
+                data = []
+                for comment in comments:
+                    try:
+                        original_text = comment["comment_text"]
+                        translated_text = GoogleTranslator(source='auto', target='en').translate(original_text)
+                        if not translated_text:
+                            continue
+                        sentiment_score = TextBlob(translated_text).sentiment.polarity
+                        sentiment = "Positive" if sentiment_score > 0 else "Negative" if sentiment_score < 0 else "Neutral"
+                        data.append([original_text, translated_text, sentiment_score, sentiment])
+                    except Exception as e:
+                        print(f"Error processing comment: {comment}, Error: {e}")
+                return pd.DataFrame(data, columns=["Original Comment", "Translated Comment", "Sentiment Score", "Sentiment"])
+
+          
+
+            video_id = st.text_input("Enter YouTube Video ID")
+
+            if st.button("Fetch and Analyze Comments"):
+                with st.spinner("Fetching comments and analyzing sentiment..."):
+                    comments = get_comment_details([video_id])
+                    df = analyze_comments(comments)
+
+
+                    if not df.empty:
+                        st.success("Done! Here are the results:")
+                        st.dataframe(df)
+
+                        csv = df.to_csv(index=False).encode('utf-8')
+                        st.download_button(
+                            label="Download as CSV",
+                            data=csv,
+                            file_name="youtube_comments_sentiment.csv",
+                            mime="text/csv"
+                        )
+                    else:
+                        st.warning("No comments found or couldn't process the video.")
+    with tab2:
+        
+
+      
+        st.title("YouTube Comments Sentiment Analysis")
+
+        # Upload CSV
+        uploaded_file = st.file_uploader("Upload your sentiment CSV file", type=["csv"])
+
+        if uploaded_file is not None:
+            df = pd.read_csv(uploaded_file)
+            
+            # Show dataframe preview
+            st.subheader("Data Preview")
+            st.dataframe(df.head())
+
+            # Count the number of each sentiment
+            sentiment_counts = df['Sentiment'].value_counts()
+
+            # Bar chart
+            st.subheader("Sentiment Distribution - Bar Chart")
+            fig_bar, ax_bar = plt.subplots()
+            sns.barplot(x=sentiment_counts.index, y=sentiment_counts.values, palette='pastel', ax=ax_bar)
+            ax_bar.set_title('Sentiment Distribution')
+            ax_bar.set_xlabel('Sentiment')
+            ax_bar.set_ylabel('Number of Comments')
+            st.pyplot(fig_bar)
+
+            # Pie chart
+            st.subheader("Sentiment Distribution - Pie Chart")
+            fig_pie, ax_pie = plt.subplots()
+            ax_pie.pie(sentiment_counts, labels=sentiment_counts.index, autopct='%1.1f%%', colors=sns.color_palette('pastel'))
+            ax_pie.set_title('Sentiment Proportion')
+            ax_pie.axis('equal')
+            st.pyplot(fig_pie)
+        else:
+            st.info("Please upload a CSV file to continue.")
+
